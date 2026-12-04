@@ -45,7 +45,7 @@ var Wenku8Plugin = class {
     __publicField(this, "name", "\u8F7B\u5C0F\u8BF4\u6587\u5E93 Wenku8");
     __publicField(this, "icon", "src/zh/wenku8/icon.png");
     __publicField(this, "site", DEFAULT_HOST);
-    __publicField(this, "version", "2.0.2");
+    __publicField(this, "version", "2.0.3");
     __publicField(this, "imageRequestInit", {
       headers: {
         Referer: DEFAULT_HOST + "/"
@@ -418,10 +418,30 @@ var Wenku8Plugin = class {
     this.saveIndex(unique);
     return unique;
   }
+  /**
+   * URLs to try for one list page, in order.
+   *
+   * The site's ranking pages (toplist.php?sort=…) are public links, but some of
+   * them answer with an empty grid for anonymous sessions. The plain article
+   * list is always public, so it is used as a second candidate: a filter tap
+   * must never leave the shelf blank. Which endpoint actually answered is
+   * reflected by the content, and failures are reported instead of swallowed.
+   */
+  listCandidates(sort, pageNo) {
+    const all = `/modules/article/articlelist.php?fullflag=0&page=${pageNo}&charset=gbk`;
+    if (sort === "full") {
+      return [
+        `/modules/article/articlelist.php?fullflag=1&page=${pageNo}&charset=gbk`,
+        all
+      ];
+    }
+    return [`/modules/article/toplist.php?sort=${sort}&page=${pageNo}&charset=gbk`, all];
+  }
   async popularNovels(pageNo, options) {
     var _a, _b, _c;
     const sort = ((_b = (_a = options == null ? void 0 : options.filters) == null ? void 0 : _a.sort) == null ? void 0 : _b.value) || "allvisit";
-    const cacheKey = `list:${sort}:${pageNo}`;
+    const effective = (options == null ? void 0 : options.showLatestNovels) ? "lastupdate" : sort;
+    const cacheKey = `list:${effective}:${pageNo}`;
     const cached = import_storage.storage.get(cacheKey);
     if (cached) {
       try {
@@ -432,15 +452,19 @@ var Wenku8Plugin = class {
       } catch {
       }
     }
-    let path;
-    if (sort === "full") {
-      path = `/modules/article/articlelist.php?fullflag=1&page=${pageNo}&charset=gbk`;
-    } else {
-      const effective = (options == null ? void 0 : options.showLatestNovels) ? "lastupdate" : sort;
-      path = `/modules/article/toplist.php?sort=${effective}&page=${pageNo}&charset=gbk`;
+    let items = [];
+    let lastError = null;
+    for (const path of this.listCandidates(effective, pageNo)) {
+      try {
+        const html = await this.fetchPage(path, "/");
+        if (!html) continue;
+        items = this.parseCards(html, this.host + path);
+        if (items.length) break;
+      } catch (error) {
+        lastError = error;
+      }
     }
-    const html = await this.fetchPage(path, "/");
-    const items = this.parseCards(html, this.host + path);
+    if (!items.length && lastError) throw lastError;
     if (items.length) {
       try {
         import_storage.storage.set(
