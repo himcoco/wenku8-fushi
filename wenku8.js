@@ -45,7 +45,7 @@ var Wenku8Plugin = class {
     __publicField(this, "name", "\u8F7B\u5C0F\u8BF4\u6587\u5E93 Wenku8");
     __publicField(this, "icon", "src/zh/wenku8/icon.png");
     __publicField(this, "site", DEFAULT_HOST);
-    __publicField(this, "version", "2.0.0");
+    __publicField(this, "version", "2.0.1");
     __publicField(this, "imageRequestInit", {
       headers: {
         Referer: DEFAULT_HOST + "/"
@@ -269,68 +269,94 @@ var Wenku8Plugin = class {
     return url.replace(/^http:\/\//, "https://");
   }
   // ------------------------------------------------------------ list parsing
-  /** Parse the book cards used by toplist / articlelist / search pages. */
+  /**
+   * Parse the book cards used by toplist / articlelist / search pages.
+   *
+   * Primary structure (matches LiteTale's production parser):
+   *   table.grid > tbody > tr > td > div  ... inside: div > a > img (a[title], a[href])
+   * Older/alternate layouts are kept as fallbacks so a redesign degrades softly.
+   */
   parseCards(html, base) {
     if (!html) return [];
     const $ = (0, import_cheerio.load)(html);
     const novels = [];
-    const singleHref = $('#content a[href*="bid="]').first().attr("href");
-    if (singleHref) {
-      const bidMatch = singleHref.match(/bid=(\d+)/);
-      if (bidMatch) {
-        novels.push({
-          name: $("#content table span b").first().text().trim() || "Untitled",
-          path: `/book/${bidMatch[1]}.htm`,
-          cover: this.https($("#content img").first().attr("src"))
-        });
-        return novels;
-      }
-    }
-    $('#content div[style*="width:373px"]').each((_, el) => {
-      const item = $(el);
-      const path = item.find("div a").first().attr("href");
-      const name = item.find("a").first().attr("title") || item.find("div a").first().text().trim();
-      if (!path || !name) return;
+    const push = (href, title, cover) => {
+      if (!href || !title) return;
+      const name = title.trim();
+      if (!name || !/\/book\/\d+\.htm/.test(href)) return;
       novels.push({
-        name: name.trim(),
-        path: this.absolute(path, base),
-        cover: this.https(item.find("img").first().attr("src"))
+        name,
+        path: this.absolute(href, base),
+        cover: this.https(cover)
+      });
+    };
+    if (this.looksLikeDetailPage($)) {
+      const title = $("#content table").eq(0).find("span b").first().text().trim() || $("h1").first().text().trim();
+      const cover = $("#content img").first().attr("src");
+      const whole = $.html() || "";
+      const idMatch = whole.match(/addbookcase\.php\?bid=(\d+)/) || whole.match(/[?&]bid=(\d+)/) || whole.match(/\/book\/(\d+)\.htm/);
+      if (title && idMatch) {
+        novels.push({ name: title, path: `/book/${idMatch[1]}.htm`, cover: this.https(cover) });
+      }
+      return novels;
+    }
+    $("table.grid tr td > div").each((_, block) => {
+      const b = $(block);
+      b.find("div > a > img").each((__, imgEl) => {
+        const img = $(imgEl);
+        const a = img.parent();
+        push(a.attr("href"), a.attr("title") || img.attr("alt") || a.text(), img.attr("src"));
       });
     });
     if (!novels.length) {
-      $('#content a[href*="/book/"][href$=".htm"]').each((_, el) => {
-        const link = $(el);
-        const href = link.attr("href");
-        const name = link.attr("title") || link.text().trim();
-        if (!href || !name) return;
-        const img = link.find("img").first().attr("src");
-        novels.push({
-          name: name.trim(),
-          path: this.absolute(href, base),
-          cover: this.https(img)
-        });
+      $('#content div[style*="width:373px"]').each((_, el) => {
+        const item = $(el);
+        const linkEl = item.find("div a").first();
+        push(
+          linkEl.attr("href"),
+          linkEl.attr("title") || linkEl.text(),
+          item.find("img").first().attr("src")
+        );
       });
     }
-    return novels;
+    if (!novels.length) {
+      $('#content a[href*="/book/"][href$=".htm"]').each((_, el) => {
+        const link = $(el);
+        push(link.attr("href"), link.attr("title") || link.text(), link.find("img").first().attr("src"));
+      });
+    }
+    const seen = /* @__PURE__ */ new Set();
+    return novels.filter((n) => {
+      if (seen.has(n.path)) return false;
+      seen.add(n.path);
+      return true;
+    });
+  }
+  looksLikeDetailPage($) {
+    const text = $("#content").text();
+    return text.includes("\u5C0F\u8BF4\u4F5C\u8005") || text.includes("\u6587\u7AE0\u72B6\u6001") || text.includes("\u5185\u5BB9\u7B80\u4ECB");
   }
   /** Parse a list page into index entries (adds author, which cards lack). */
   parseIndexEntries(html, base) {
     if (!html) return [];
     const $ = (0, import_cheerio.load)(html);
     const out = [];
-    $('#content div[style*="width:373px"]').each((_, el) => {
-      const item = $(el);
-      const link = item.find("div a").first();
-      const path = link.attr("href");
-      const name = link.attr("title") || link.text().trim();
-      if (!path || !name) return;
-      const text = item.text();
+    $("table.grid tr td > div").each((_, block) => {
+      const text = $(block).text();
       const authorMatch = text.match(/作者[：:]\s*([^\s|/]+)/);
-      out.push({
-        n: name.trim(),
-        a: authorMatch ? authorMatch[1].trim() : "",
-        p: this.absolute(path, base),
-        c: this.https(item.find("img").first().attr("src"))
+      const author = authorMatch ? authorMatch[1].trim() : "";
+      $(block).find("div > a > img").each((__, imgEl) => {
+        const img = $(imgEl);
+        const a = img.parent();
+        const href = a.attr("href");
+        const title = a.attr("title") || img.attr("alt") || a.text();
+        if (!href || !title || !/\/book\/\d+\.htm/.test(href)) return;
+        out.push({
+          n: title.trim(),
+          a: author,
+          p: this.absolute(href, base),
+          c: this.https(img.attr("src"))
+        });
       });
     });
     if (!out.length) {
