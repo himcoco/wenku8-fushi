@@ -30,33 +30,47 @@ var import_cheerio = require("cheerio");
 var import_novelStatus = require("@libs/novelStatus");
 var import_storage = require("@libs/storage");
 var import_urlencode = require("urlencode");
+var DEFAULT_HOST = "https://www.wenku8.net";
+var FALLBACK_HOSTS = [
+  "https://www.wenku8.net",
+  "https://www.wenku8.cc",
+  "https://www.wenku8.com"
+];
+var UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
+var INDEX_KEY = "catalogueIndex";
+var INDEX_TTL_MS = 7 * 24 * 60 * 60 * 1e3;
 var Wenku8Plugin = class {
   constructor() {
     __publicField(this, "id", "wenku8");
     __publicField(this, "name", "\u8F7B\u5C0F\u8BF4\u6587\u5E93 Wenku8");
     __publicField(this, "icon", "src/zh/wenku8/icon.png");
-    __publicField(this, "site", "https://www.wenku8.cc");
-    __publicField(this, "version", "1.0.0");
+    __publicField(this, "site", DEFAULT_HOST);
+    __publicField(this, "version", "2.0.0");
     __publicField(this, "imageRequestInit", {
       headers: {
-        Referer: "https://www.wenku8.cc/"
+        Referer: DEFAULT_HOST + "/"
       }
     });
     __publicField(this, "webStorageUtilized", true);
     __publicField(this, "pluginSettings", {
       host: {
-        value: "https://www.wenku8.cc",
-        label: "\u7AD9\u70B9\u57DF\u540D\uFF08www.wenku8.cc \u6216 www.wenku8.net\uFF09",
+        value: DEFAULT_HOST,
+        label: "\u4E3B\u57DF\u540D\uFF08www.wenku8.net / .cc / .com\uFF1B\u5931\u8D25\u4F1A\u81EA\u52A8\u5C1D\u8BD5\u5176\u5B83\uFF09",
         type: "Text"
       },
       cookie: {
         value: "",
-        label: "Cookie\uFF08\u53EF\u9009\uFF1B\u7AD9\u70B9\u8981\u6C42\u767B\u5F55\u65F6\u7C98\u8D34\u6D4F\u89C8\u5668 Cookie\uFF09",
+        label: "Cookie\uFF08\u53EF\u9009\uFF1B\u4E5F\u53EF\u7528\u6765\u6E90\u83DC\u5355\u91CC\u7684\u300C\u767B\u5F55\u300D\u4FDD\u5B58\u4F1A\u8BDD\uFF09",
         type: "Text"
       },
       delayMs: {
         value: "3000",
         label: "\u8BF7\u6C42\u95F4\u9694\u6BEB\u79D2\uFF08\u7AD9\u70B9\u9650\u6D41\u4E25\u683C\uFF0C\u5EFA\u8BAE \u2265 3000\uFF09",
+        type: "Text"
+      },
+      indexPages: {
+        value: "30",
+        label: "\u79BB\u7EBF\u76EE\u5F55\u7D22\u5F15\u9875\u6570\uFF08\u641C\u7D22\u515C\u5E95\u7528\uFF1B0 \u8868\u793A\u7981\u7528\uFF0C\u6BCF\u9875\u7EA6 20 \u672C\uFF09",
         type: "Text"
       }
     });
@@ -67,6 +81,7 @@ var Wenku8Plugin = class {
           { label: "\u70ED\u95E8", value: "allvisit" },
           { label: "\u66F4\u65B0", value: "lastupdate" },
           { label: "\u65B0\u4E66", value: "postdate" },
+          { label: "\u52A8\u753B\u5316", value: "anime" },
           { label: "\u5168\u672C", value: "full" }
         ],
         type: import_filterInputs.FilterTypes.Picker,
@@ -75,10 +90,16 @@ var Wenku8Plugin = class {
     });
     /** Last request timestamp, used to serialize requests. */
     __publicField(this, "lastFetch", 0);
-    __publicField(this, "resolveUrl", (path, isNovel) => this.absolute(path, this.host));
+    /** Hosts confirmed to work during this app session. */
+    __publicField(this, "goodHost");
+    // ----------------------------------------------------------- plugin methods
+    __publicField(this, "resolveUrl", (path, _isNovel) => this.absolute(path, this.host));
   }
-  get host() {
-    return import_storage.storage.get("host") || this.site;
+  // ---------------------------------------------------------------- settings
+  get configuredHost() {
+    const raw = import_storage.storage.get("host") || DEFAULT_HOST;
+    const host = raw.trim().replace(/\/+$/, "");
+    return /^https?:\/\//i.test(host) ? host : `https://${host}`;
   }
   get cookie() {
     return import_storage.storage.get("cookie") || "";
@@ -87,45 +108,167 @@ var Wenku8Plugin = class {
     const raw = Number(import_storage.storage.get("delayMs"));
     return Number.isFinite(raw) && raw >= 0 ? raw : 3e3;
   }
+  get indexPages() {
+    const raw = Number(import_storage.storage.get("indexPages"));
+    if (!Number.isFinite(raw)) return 30;
+    return Math.max(0, Math.min(200, Math.floor(raw)));
+  }
+  /** A host that already worked goes first, then configured, then fallbacks. */
+  hostCandidates() {
+    const list = [
+      ...this.goodHost ? [this.goodHost] : [],
+      this.configuredHost,
+      ...FALLBACK_HOSTS
+    ];
+    const seen = /* @__PURE__ */ new Set();
+    const out = [];
+    for (const h of list) {
+      const normalized = h.replace(/\/+$/, "");
+      if (!normalized || seen.has(normalized)) continue;
+      seen.add(normalized);
+      out.push(normalized);
+    }
+    return out;
+  }
+  get host() {
+    return this.goodHost || this.configuredHost;
+  }
+  // ------------------------------------------------------------- fetch layer
   async waitSlot() {
     const wait = this.delayMs - (Date.now() - this.lastFetch);
     if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
     this.lastFetch = Date.now();
   }
-  /** GBK fetch with retry on 429 / empty responses. */
-  async fetchHtml(url) {
-    const init = {
-      headers: {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
-        Referer: this.host + "/",
-        Accept: "text/html,application/xhtml+xml,*/*;q=0.8",
-        ...this.cookie ? { Cookie: this.cookie } : {}
-      }
+  headers(host, referer) {
+    const base = {
+      "User-Agent": UA,
+      Referer: referer || host + "/",
+      Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+      "Accept-Language": "zh-CN,zh;q=0.9"
     };
-    for (let attempt = 0; attempt < 3; attempt++) {
-      await this.waitSlot();
-      const body = await (0, import_fetch.fetchText)(url, init, "gbk");
-      if (body) return body;
-      const probe = await (0, import_fetch.fetchApi)(url, init);
-      if (probe.status === 429) {
-        await new Promise((resolve) => setTimeout(resolve, 3e3 * (attempt + 1)));
-        continue;
+    const cookie = this.cookie;
+    if (cookie) base.Cookie = cookie;
+    return base;
+  }
+  /**
+   * One raw request. Uses fetchText with GBK decoding (the documented way to
+   * handle this site) so no TextDecoder is required at runtime. When it comes
+   * back empty we probe the status once to tell 403/429 apart from an empty body.
+   */
+  async rawFetch(url, referer) {
+    await this.waitSlot();
+    const init = { headers: this.headers(this.hostFromUrl(url), referer) };
+    let html = "";
+    try {
+      html = await (0, import_fetch.fetchText)(url, init, "gbk");
+    } catch {
+      html = "";
+    }
+    if (html) return { html, status: 200, url };
+    await this.waitSlot();
+    try {
+      const res = await (0, import_fetch.fetchApi)(url, init);
+      return { html: "", status: res.status, url };
+    } catch {
+      return { html: "", status: 0, url };
+    }
+  }
+  hostFromUrl(url) {
+    const m = /^(https?:\/\/[^/]+)/i.exec(url);
+    return m ? m[1] : this.host;
+  }
+  /** Looks like a Cloudflare / anti-bot interstitial rather than real content. */
+  isChallenge(html, status) {
+    if (!html) return status === 403 || status === 503;
+    const head = html.slice(0, 4e3).toLowerCase();
+    return head.includes("just a moment") || head.includes("cf-browser-verification") || head.includes("cloudflare") || head.includes("attention required") || head.includes("enable javascript and cookies");
+  }
+  /**
+   * A bare nginx 403 means the host refuses this endpoint outright; no amount
+   * of session work will help, so move on to the next mirror immediately.
+   */
+  isHardBlock(html, status) {
+    const head = html.slice(0, 600).toLowerCase();
+    if (head.includes("<title>403 forbidden</title>")) return true;
+    if (status !== 403) return false;
+    if (head.includes("just a moment") || head.includes("cloudflare")) return false;
+    return head.includes("nginx") || html.length < 800;
+  }
+  /** Visit the site root and login page so the cookie jar receives a session. */
+  async initSession(host) {
+    try {
+      await this.rawFetch(`${host}/`, `${host}/`);
+      await this.rawFetch(`${host}/login.php`, `${host}/login.php`);
+    } catch {
+    }
+  }
+  /** Last-resort: render the URL in a real browser session. */
+  async viaWebview(url) {
+    if (typeof import_fetch.fetchViaWebview !== "function") return "";
+    try {
+      const result = await (0, import_fetch.fetchViaWebview)(url, { timeoutMs: 2e4, settleMs: 800 });
+      return (result == null ? void 0 : result.ok) ? result.html || "" : "";
+    } catch {
+      return "";
+    }
+  }
+  /**
+   * Fetch a page with the full recovery ladder:
+   * native -> session init + one retry -> WebView -> next mirror.
+   */
+  async fetchPage(pathOrUrl, refererPath = "/") {
+    const isAbsolute = /^https?:\/\//i.test(pathOrUrl);
+    let lastStatus = 0;
+    let webviewTried = false;
+    for (const host of this.hostCandidates()) {
+      const url = isAbsolute ? pathOrUrl.replace(/^https?:\/\/[^/]+/i, host) : host + pathOrUrl;
+      const referer = host + refererPath;
+      let attempt = await this.rawFetch(url, referer);
+      lastStatus = attempt.status;
+      if (this.isHardBlock(attempt.html, attempt.status)) continue;
+      if (this.isChallenge(attempt.html, attempt.status)) {
+        await this.initSession(host);
+        attempt = await this.rawFetch(url, referer);
+        lastStatus = attempt.status;
       }
-      break;
+      if (attempt.html && !this.isChallenge(attempt.html, attempt.status)) {
+        this.goodHost = host;
+        return attempt.html;
+      }
+      if (!webviewTried) {
+        webviewTried = true;
+        const rendered = await this.viaWebview(url);
+        if (rendered && !this.isChallenge(rendered, 200)) {
+          const looksLikeSite = rendered.includes("/book/") || rendered.includes("wenku8");
+          if (looksLikeSite) {
+            this.goodHost = host;
+            return rendered;
+          }
+        }
+      }
+    }
+    if (lastStatus === 429) {
+      throw Error("\u6587\u5E938\u6682\u65F6\u9650\u5236\u4E86\u8BF7\u6C42\uFF08HTTP 429\uFF09\uFF0C\u8BF7\u7A0D\u540E\u518D\u8BD5\uFF0C\u6216\u628A\u300C\u8BF7\u6C42\u95F4\u9694\u6BEB\u79D2\u300D\u8C03\u5927\u3002");
     }
     return "";
   }
+  // ----------------------------------------------------------------- helpers
   absolute(pathOrUrl, base) {
     if (!pathOrUrl) return "";
     if (/^https?:\/\//i.test(pathOrUrl)) return pathOrUrl;
     if (pathOrUrl.startsWith("//")) return "https:" + pathOrUrl;
     if (pathOrUrl.startsWith("/")) return this.host + pathOrUrl;
-    return new URL(pathOrUrl, base).toString();
+    try {
+      return new URL(pathOrUrl, base).toString();
+    } catch {
+      return pathOrUrl;
+    }
   }
   https(url) {
     if (!url) return void 0;
     return url.replace(/^http:\/\//, "https://");
   }
+  // ------------------------------------------------------------ list parsing
   /** Parse the book cards used by toplist / articlelist / search pages. */
   parseCards(html, base) {
     if (!html) return [];
@@ -170,23 +313,124 @@ var Wenku8Plugin = class {
     }
     return novels;
   }
+  /** Parse a list page into index entries (adds author, which cards lack). */
+  parseIndexEntries(html, base) {
+    if (!html) return [];
+    const $ = (0, import_cheerio.load)(html);
+    const out = [];
+    $('#content div[style*="width:373px"]').each((_, el) => {
+      const item = $(el);
+      const link = item.find("div a").first();
+      const path = link.attr("href");
+      const name = link.attr("title") || link.text().trim();
+      if (!path || !name) return;
+      const text = item.text();
+      const authorMatch = text.match(/作者[：:]\s*([^\s|/]+)/);
+      out.push({
+        n: name.trim(),
+        a: authorMatch ? authorMatch[1].trim() : "",
+        p: this.absolute(path, base),
+        c: this.https(item.find("img").first().attr("src"))
+      });
+    });
+    if (!out.length) {
+      for (const novel of this.parseCards(html, base)) {
+        out.push({ n: novel.name, a: "", p: novel.path, c: novel.cover });
+      }
+    }
+    return out;
+  }
+  // ------------------------------------------------------------ search index
+  loadCachedIndex() {
+    var _a;
+    try {
+      const raw = import_storage.storage.get(INDEX_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!((_a = parsed == null ? void 0 : parsed.entries) == null ? void 0 : _a.length)) return null;
+      if (Date.now() - parsed.at > INDEX_TTL_MS) return null;
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+  saveIndex(entries) {
+    try {
+      import_storage.storage.set(
+        INDEX_KEY,
+        JSON.stringify({ at: Date.now(), entries }),
+        new Date(Date.now() + INDEX_TTL_MS)
+      );
+    } catch {
+    }
+  }
+  /** Build/refresh the offline catalogue index from articlelist pages. */
+  async buildIndex() {
+    const pages = this.indexPages;
+    if (!pages) return [];
+    const startedAt = Date.now();
+    const deadline = startedAt + 90 * 1e3;
+    const collected = [];
+    for (let page = 1; page <= pages; page++) {
+      if (Date.now() > deadline) break;
+      const html = await this.fetchPage(
+        `/modules/article/articlelist.php?fullflag=1&page=${page}&charset=gbk`,
+        "/"
+      );
+      if (!html) break;
+      const entries = this.parseIndexEntries(html, this.host);
+      if (!entries.length) break;
+      collected.push(...entries);
+    }
+    if (!collected.length) return [];
+    const seen = /* @__PURE__ */ new Set();
+    const unique = collected.filter((e) => {
+      if (seen.has(e.p)) return false;
+      seen.add(e.p);
+      return true;
+    });
+    this.saveIndex(unique);
+    return unique;
+  }
   async popularNovels(pageNo, options) {
-    var _a, _b;
+    var _a, _b, _c;
     const sort = ((_b = (_a = options == null ? void 0 : options.filters) == null ? void 0 : _a.sort) == null ? void 0 : _b.value) || "allvisit";
-    let url;
+    const cacheKey = `list:${sort}:${pageNo}`;
+    const cached = import_storage.storage.get(cacheKey);
+    if (cached) {
+      try {
+        const parsed = JSON.parse(cached);
+        if (((_c = parsed == null ? void 0 : parsed.items) == null ? void 0 : _c.length) && Date.now() - parsed.at < 10 * 60 * 1e3) {
+          return parsed.items;
+        }
+      } catch {
+      }
+    }
+    let path;
     if (sort === "full") {
-      url = `${this.host}/modules/article/articlelist.php?fullflag=1&page=${pageNo}&charset=gbk`;
+      path = `/modules/article/articlelist.php?fullflag=1&page=${pageNo}&charset=gbk`;
     } else {
       const effective = (options == null ? void 0 : options.showLatestNovels) ? "lastupdate" : sort;
-      url = `${this.host}/modules/article/toplist.php?sort=${effective}&page=${pageNo}&charset=gbk`;
+      path = `/modules/article/toplist.php?sort=${effective}&page=${pageNo}&charset=gbk`;
     }
-    const html = await this.fetchHtml(url);
-    return this.parseCards(html, url);
+    const html = await this.fetchPage(path, "/");
+    const items = this.parseCards(html, this.host + path);
+    if (items.length) {
+      try {
+        import_storage.storage.set(
+          cacheKey,
+          JSON.stringify({ at: Date.now(), items }),
+          new Date(Date.now() + 10 * 60 * 1e3)
+        );
+      } catch {
+      }
+    }
+    return items;
   }
   async parseNovel(novelPath) {
     const detailUrl = this.absolute(novelPath, this.host);
-    const html = await this.fetchHtml(detailUrl);
-    if (!html) throw Error("\u65E0\u6CD5\u83B7\u53D6\u5C0F\u8BF4\u8BE6\u60C5\uFF0C\u8BF7\u68C0\u67E5\u7F51\u7EDC\u6216\u7AD9\u70B9\u767B\u5F55\u72B6\u6001");
+    const html = await this.fetchPage(detailUrl, "/");
+    if (!html) throw Error("\u65E0\u6CD5\u83B7\u53D6\u5C0F\u8BF4\u8BE6\u60C5\uFF1A\u7AD9\u70B9\u8981\u6C42\u9A8C\u8BC1\u6216\u767B\u5F55\uFF0C\u8BF7\u5728\u6765\u6E90\u83DC\u5355\u70B9\u300C\u767B\u5F55\u300D\u540E\u518D\u8BD5\u3002");
     const $ = (0, import_cheerio.load)(html);
     const content = $("#content");
     const novel = {
@@ -196,32 +440,27 @@ var Wenku8Plugin = class {
     novel.cover = this.https(content.find("img").first().attr("src"));
     const rows = content.find("table").eq(0).find("tr");
     rows.each((_, row) => {
-      const cells = $(row).find("td");
-      cells.each((__, cell) => {
+      $(row).find("td").each((__, cell) => {
         const text = $(cell).text().trim();
         if (text.startsWith("\u5C0F\u8BF4\u4F5C\u8005\uFF1A")) novel.author = text.slice(5).trim();
-        if (text.startsWith("\u4F5C\u8005\uFF1A")) novel.author = text.slice(3).trim();
+        else if (text.startsWith("\u4F5C\u8005\uFF1A")) novel.author = text.slice(3).trim();
         if (text.startsWith("\u6587\u7AE0\u72B6\u6001\uFF1A")) {
           const status = text.slice(5).trim();
           novel.status = status.includes("\u5B8C\u7ED3") || status.includes("\u5B8C\u672C") ? import_novelStatus.NovelStatus.Completed : status.includes("\u8FDE\u8F7D") ? import_novelStatus.NovelStatus.Ongoing : import_novelStatus.NovelStatus.Unknown;
         }
       });
     });
-    const tags = content.find("span.hottext").filter(
-      (_, el) => $(el).text().includes("\u4F5C\u54C1Tags")
-    ).first().text().replace("\u4F5C\u54C1Tags\uFF1A", "").trim();
+    const tags = content.find("span.hottext").filter((_, el) => $(el).text().includes("\u4F5C\u54C1Tags")).first().text().replace("\u4F5C\u54C1Tags\uFF1A", "").trim();
     if (tags) novel.genres = tags.split(/\s+/).join(", ");
-    const summaryLabel = content.find("span.hottext").filter(
-      (_, el) => $(el).text().includes("\u5185\u5BB9\u7B80\u4ECB")
-    ).first();
+    const summaryLabel = content.find("span.hottext").filter((_, el) => $(el).text().includes("\u5185\u5BB9\u7B80\u4ECB")).first();
     if (summaryLabel.length) {
       novel.summary = summaryLabel.nextAll("span").first().html() || void 0;
     }
     const tocHref = content.find('a[href*="/novel/"][href$="index.htm"]').first().attr("href");
-    if (!tocHref) throw Error("\u672A\u627E\u5230\u5C0F\u8BF4\u76EE\u5F55\u94FE\u63A5\uFF0C\u7AD9\u70B9\u53EF\u80FD\u5DF2\u6539\u7248");
+    if (!tocHref) throw Error("\u672A\u627E\u5230\u5C0F\u8BF4\u76EE\u5F55\u94FE\u63A5\uFF0C\u7AD9\u70B9\u53EF\u80FD\u5DF2\u6539\u7248\u3002");
     const tocUrl = this.absolute(tocHref, detailUrl);
-    const tocHtml = await this.fetchHtml(tocUrl);
-    if (!tocHtml) throw Error("\u65E0\u6CD5\u83B7\u53D6\u5C0F\u8BF4\u76EE\u5F55");
+    const tocHtml = await this.fetchPage(tocUrl, "/");
+    if (!tocHtml) throw Error("\u65E0\u6CD5\u83B7\u53D6\u5C0F\u8BF4\u76EE\u5F55\u3002");
     const toc = (0, import_cheerio.load)(tocHtml);
     const chapters = [];
     let chapterNumber = 0;
@@ -246,8 +485,8 @@ var Wenku8Plugin = class {
   }
   async parseChapter(chapterPath) {
     const url = this.absolute(chapterPath, this.host);
-    const html = await this.fetchHtml(url);
-    if (!html) return "<p>\u7AE0\u8282\u52A0\u8F7D\u5931\u8D25\uFF0C\u8BF7\u68C0\u67E5\u7F51\u7EDC\u6216\u7AD9\u70B9\u767B\u5F55\u72B6\u6001</p>";
+    const html = await this.fetchPage(url, "/");
+    if (!html) return "<p>\u7AE0\u8282\u52A0\u8F7D\u5931\u8D25\uFF1A\u7AD9\u70B9\u8981\u6C42\u9A8C\u8BC1\u6216\u767B\u5F55\uFF0C\u8BF7\u5728\u6765\u6E90\u83DC\u5355\u70B9\u300C\u767B\u5F55\u300D\u540E\u518D\u8BD5\u3002</p>";
     const $ = (0, import_cheerio.load)(html);
     const content = $("#content");
     content.find("ul#contentdp").remove();
@@ -259,10 +498,25 @@ var Wenku8Plugin = class {
     return content.html() || "";
   }
   async searchNovels(searchTerm, pageNo) {
-    const keyword = (0, import_urlencode.encode)(searchTerm, "gbk");
-    const url = `${this.host}/modules/article/search.php?searchtype=articlename&searchkey=${keyword}&page=${pageNo}&charset=gbk`;
-    const html = await this.fetchHtml(url);
-    return this.parseCards(html, url);
+    var _a;
+    const keyword = searchTerm.trim();
+    if (!keyword) return [];
+    const encoded = (0, import_urlencode.encode)(keyword, "gbk");
+    const searchPath = `/modules/article/search.php?searchtype=articlename&searchkey=${encoded}&page=${pageNo}&charset=gbk`;
+    const html = await this.fetchPage(searchPath, "/");
+    const direct = this.parseCards(html, this.host + searchPath);
+    if (direct.length) return direct;
+    if (pageNo > 1) return [];
+    let index = this.loadCachedIndex();
+    if (!index) {
+      const built = await this.buildIndex();
+      if (built.length) index = { at: Date.now(), entries: built };
+    }
+    if (!((_a = index == null ? void 0 : index.entries) == null ? void 0 : _a.length)) return [];
+    const needle = keyword.toLowerCase();
+    return index.entries.filter(
+      (e) => e.n.toLowerCase().includes(needle) || e.a.toLowerCase().includes(needle)
+    ).slice(0, 60).map((e) => ({ name: e.n, path: e.p, cover: e.c }));
   }
 };
 var wenku8_default = new Wenku8Plugin();

@@ -1,50 +1,86 @@
 # wenku8-fushi
 
-一个 LNReader 格式的轻小说文库（Wenku8）插件，可直接在 Fushi 的小说扩展中使用。
+轻小说文库（Wenku8）插件，LNReader 格式，可直接在 **Fushi** 的小说扩展里使用。
 
-## 已完成的工作
+当前版本：**2.0.0**
 
-- 依据 2026-12-04 实测的 `www.wenku8.cc` 页面结构编写插件，覆盖详情页、目录页、章节正文、搜索、榜单。
-- 站点为 GBK 编码，全部请求使用 `fetchText(url, init, 'gbk')` 解码。
-- 站点限流严格（429），内置请求串行化（默认 3 秒间隔）与退避重试。
-- 提供 `host` / `cookie` / `delayMs` 三个插件设置项。
-- 已用真实页面样本校验选择器：书名、作者、状态、标签、简介、148 个章节、正文提取全部通过。
+## 安装
+
+在 Fushi：底栏 **浏览 → 扩展 → 小说 → 仓库 → 添加扩展仓库**，粘贴：
+
+```
+https://raw.githubusercontent.com/himcoco/wenku8-fushi/main/plugins.min.json
+```
+
+然后在扩展列表安装「轻小说文库 Wenku8」。
+
+> 索引 URL 由 `release.config.json` 生成，换账号后请重新跑
+> `node scripts/release.mjs`，不要手改 `plugins.min.json`。
+
+## 用法要点
+
+- **先登录**：文库8 的列表与正文对未登录会话经常返回 403 / CF 挑战。
+  在 Fushi 来源菜单点「登录」，用内置浏览器登录站点后保存会话；
+  或在插件设置里粘贴浏览器 Cookie。
+- **主域名**：默认 `https://www.wenku8.net`。请求失败会自动依次尝试
+  `.cc` / `.com`，并把可用域名记住优先使用。
+- **请求间隔**：默认 3000 ms；遇到 429 就调大（如 5000）。
+- **离线索引兜底**：「离线目录索引页数」默认 30；站点搜索接口被限制时，
+  插件用该索引在本地按书名 / 作者匹配。
+
+## 2.0.0 做了什么
+
+1.0.0 只能读详情 / 目录 / 正文，列表和搜索全空。这一版参照成熟客户端
+（LiteTale）的生产实现补齐了容错链路：
+
+| 能力 | 说明 |
+| --- | --- |
+| 多域名回退 | `.net` → `.cc` → `.com`，成功过的域名优先复用 |
+| 会话初始化 | 命中 403 / CF 挑战时，先访问首页与 `login.php` 让 Cookie 落地，再重试一次 |
+| 硬封锁识别 | 识别 nginx 裸 403，直接换镜像，不做无意义重试 |
+| WebView 回退 | 应用支持 `fetchViaWebview` 时，用真实浏览器会话渲染页面 |
+| 离线搜索索引 | 搜索接口被限制时，从全本目录分页建索引并缓存 7 天 |
+| 列表短期缓存 | 榜单 / 列表缓存 10 分钟，翻页来回不重复打站点 |
+| 429 明确报错 | 给出可操作提示，而不是静默返回空列表 |
 
 ## 文件结构
 
-```
-wenku8-fushi/
-├── src/wenku8.ts        # TypeScript 源码
-├── .dist/wenku8.js      # 编译后的插件脚本（Fushi 实际下载执行的就是它）
-├── plugins.min.json     # 仓库索引 —— 填进 Fushi「扩展仓库地址」的是这个文件的 URL
-├── icon/icon.png        # 96x96 图标
-└── test/                # 选择器校验脚本与真实页面样本
-```
+| 文件 | 作用 |
+| --- | --- |
+| `src/wenku8.ts` | 插件源码（唯一需要编辑的实现文件） |
+| `.dist/wenku8.js` | 编译产物 |
+| `wenku8.js` | 仓库根目录副本，`plugins.min.json` 指向它 |
+| `plugins.min.json` | 仓库索引（生成物，不要手改） |
+| `release.config.json` | 账号 / 仓库 / 版本 / 域名等全部可迁移配置 |
+| `scripts/release.mjs` | 编译 + 生成清单，一条命令完成发布 |
+| `test/harness.mjs` | 离线运行时测试（24 项断言） |
+| `test/verify.mjs` | 基于真实页面样本的选择器校验 |
+| `MIGRATION.md` | 换账号 / 换机器 / 换域名的迁移说明 |
 
-## 部署步骤
-
-1. 在 GitHub 新建一个公开仓库，例如 `wenku8-fushi`，把本目录所有文件上传到 `main` 分支。
-2. 编辑 `plugins.min.json`，把两处 `REPLACE_ME` 换成你的 GitHub 用户名。
-3. 得到索引 URL，形如：
-
-   ```
-   https://raw.githubusercontent.com/<你的用户名>/wenku8-fushi/main/plugins.min.json
-   ```
-
-4. 在 Fushi 中：底栏 **浏览 → 扩展 → 小说 → 仓库 → 添加扩展仓库**，粘贴上面的索引 URL，确认。
-5. 在扩展列表中找到「轻小说文库 Wenku8」，点 **安装**。
-6. 打开来源即可搜索、阅读，或按章节范围下载成 EPUB。
-
-## 使用注意
-
-- 默认域名是 `www.wenku8.cc`（实测可用）。若你有 `.net` 账号，可在插件设置里把 `host` 改为 `https://www.wenku8.net`。
-- 站点现在会跳转登录页。若搜索或章节为空，在来源菜单点 **登录** 完成站点登录，或在插件设置里粘贴浏览器 Cookie。
-- 若出现验证或 429，把 `delayMs` 调大到 5000 以上。
-- 请遵守源站使用条款，内容版权归原作者所有。
-
-## 本地校验
+## 开发
 
 ```bash
-npm install cheerio@1.0.0
-node test/verify.mjs
+npm install --no-save cheerio@1.0.0   # 仅测试需要
+node test/harness.mjs                 # 24 项离线断言
+node scripts/release.mjs --print      # 构建并打印索引 URL
 ```
+
+`test/harness.mjs` 会 mock 掉 `@libs/*` 运行时，覆盖：正常解析、
+CF 挑战→会话重试、nginx 硬封锁→镜像回退、原生全挂→WebView 回退、
+搜索接口封锁→离线索引、429 报错。
+
+## 迁移
+
+见 [MIGRATION.md](MIGRATION.md)。核心只有一句：改 `release.config.json`
+里的 `owner` / `repo`，跑 `node scripts/release.mjs`。
+
+## 技术约束
+
+插件运行在受限 JS 沙箱，只能用 `@libs/fetch` / `cheerio` / `@libs/storage`
+等白名单模块。因此：
+
+- 无法自行维护 CookieStore（依赖应用注入的会话，或用户粘贴 Cookie）；
+- `fetchViaWebview` 仅部分应用版本提供，代码用 `typeof` 做了保护；
+- 离线索引受存储与耗时限制，默认取前 30 页（约 600 本），可调。
+
+内容版权归原作者与源站所有，请遵守源站使用条款。
