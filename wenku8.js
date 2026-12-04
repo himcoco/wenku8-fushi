@@ -45,7 +45,7 @@ var Wenku8Plugin = class {
     __publicField(this, "name", "\u8F7B\u5C0F\u8BF4\u6587\u5E93 Wenku8");
     __publicField(this, "icon", "src/zh/wenku8/icon.png");
     __publicField(this, "site", DEFAULT_HOST);
-    __publicField(this, "version", "2.0.1");
+    __publicField(this, "version", "2.0.2");
     __publicField(this, "imageRequestInit", {
       headers: {
         Referer: DEFAULT_HOST + "/"
@@ -69,7 +69,7 @@ var Wenku8Plugin = class {
         type: "Text"
       },
       indexPages: {
-        value: "30",
+        value: "12",
         label: "\u79BB\u7EBF\u76EE\u5F55\u7D22\u5F15\u9875\u6570\uFF08\u641C\u7D22\u515C\u5E95\u7528\uFF1B0 \u8868\u793A\u7981\u7528\uFF0C\u6BCF\u9875\u7EA6 20 \u672C\uFF09",
         type: "Text"
       }
@@ -110,7 +110,7 @@ var Wenku8Plugin = class {
   }
   get indexPages() {
     const raw = Number(import_storage.storage.get("indexPages"));
-    if (!Number.isFinite(raw)) return 30;
+    if (!Number.isFinite(raw)) return 12;
     return Math.max(0, Math.min(200, Math.floor(raw)));
   }
   /** A host that already worked goes first, then configured, then fallbacks. */
@@ -395,7 +395,7 @@ var Wenku8Plugin = class {
     const pages = this.indexPages;
     if (!pages) return [];
     const startedAt = Date.now();
-    const deadline = startedAt + 90 * 1e3;
+    const deadline = startedAt + 60 * 1e3;
     const collected = [];
     for (let page = 1; page <= pages; page++) {
       if (Date.now() > deadline) break;
